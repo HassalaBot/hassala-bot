@@ -1,4 +1,4 @@
-"""Hassala — Binance Spot Testnet only. All amounts are virtual."""
+"""Hassala 2.2 — paper trading using public Kraken market data; Testnet validation separate."""
 from __future__ import annotations
 import csv
 import hashlib
@@ -14,7 +14,9 @@ from datetime import datetime, timezone
 
 BASE = "https://testnet.binance.vision"
 SYMBOLS = ("BTCUSDT", "ETHUSDT")
-SAR = 3.75  # fixed display conversion, not a live FX quote
+PAPER_SYMBOLS = ("BTC/USD", "ETH/USD")
+KRAKEN_PAIRS = {"BTC/USD":"XBTUSD","ETH/USD":"ETHUSD"}
+SAR = 3.75  # fixed USD display conversion, not a live FX quote
 START = 500 / SAR
 FEE = .001
 SLIPPAGE = .0005
@@ -82,6 +84,34 @@ class Testnet:
             raise ValueError("Invalid market")
         # The /order/test endpoint validates but does not send to matching engine.
         return self.call("/api/v3/order/test",{"symbol":symbol,"side":"BUY","type":"MARKET","quoteOrderQty":"26.66"},method="POST",signed=True)
+
+class PublicMarket:
+    """Independent public market data. No orders, accounts or credentials."""
+    def candles(self, symbol, limit=500):
+        if symbol not in KRAKEN_PAIRS or not 20 <= limit <= 719:
+            raise ValueError("سوق أو عدد شموع غير صالح")
+        query=urllib.parse.urlencode({"pair":KRAKEN_PAIRS[symbol],"interval":5})
+        req=urllib.request.Request("https://api.kraken.com/0/public/OHLC?"+query,
+                                    headers={"Accept":"application/json","User-Agent":"Hassala-Paper/2.2"})
+        try:
+            with urllib.request.build_opener(NoRedirect()).open(req,timeout=15) as res:
+                result=json.load(res)
+            if result.get("error"):
+                raise ApiError("تعذر جلب بيانات Kraken")
+            datasets=[v for k,v in result["result"].items() if k!="last"]
+            if len(datasets)!=1:
+                raise ValueError("Invalid market payload")
+            # The last OHLC row is the current, unfinished candle.
+            rows=datasets[0][:-1][-limit:]
+            cs=[Candle(int(r[0])*1000,float(r[1]),float(r[4])) for r in rows]
+            validate(cs)
+            if int(time.time()*1000)-cs[-1].ts>2*INTERVAL+60000:
+                raise ApiError("بيانات السوق قديمة؛ تم إيقاف المحاكاة")
+            return cs
+        except urllib.error.HTTPError as e:
+            raise ApiError(f"Kraken HTTP {e.code}: تعذر الاتصال بمصدر البيانات") from None
+        except (OSError, KeyError, TypeError, ValueError, IndexError):
+            raise ApiError("تعذر جلب شموع مكتملة وصالحة من Kraken") from None
 
 @dataclass(frozen=True)
 class Candle:
@@ -177,7 +207,7 @@ def backtest(cs,preset):
 
 def export_logs(bot):
     f=io.StringIO()
-    w=csv.writer(f);w.writerow(["UTC","العملية","سعر USDT","نتيجة البيع SAR","السبب"])
+    w=csv.writer(f);w.writerow(["UTC","العملية","سعر USD","نتيجة البيع SAR","السبب"])
     for ts,side,p,pnl,reason in bot.logs:
         w.writerow([datetime.fromtimestamp(ts/1000,timezone.utc).isoformat(),side,p,pnl if side=="بيع" else "",reason])
     return "\ufeff"+f.getvalue()
@@ -193,14 +223,15 @@ def main():
     [data-testid="stMetricValue"] {font-variant-numeric:tabular-nums}
     </style>""",unsafe_allow_html=True)
     st.title("◉ حصّالة")
-    st.caption("مختبر تداول | Binance Spot Testnet")
-    st.info("أموال افتراضية فقط. محرك الصفقات محلي، لا يرسل أوامر تنفيذ للبورصة. اختبار API منفصل.")
+    st.caption("حصّالة 2.2 | بيانات Kraken العامة")
+    st.info("أموال افتراضية فقط. أسعار السوق من Kraken دون تسجيل أو مفاتيح. محرك الصفقات لا يرسل أوامر تنفيذ لأي بورصة.")
     ss=st.session_state
     ss.setdefault("running",False);ss.setdefault("bot",None);ss.setdefault("error","")
     ss.setdefault("checked",False)
     tab, hist, keys=st.tabs(["المحفظة","اختبار تاريخي","الاتصال الآمن"])
     with keys:
-        st.subheader("مفاتيح Testnet")
+        st.subheader("مفاتيح Binance Testnet (اختياري)")
+        st.warning("اتصال بايننس منفصل عن المحاكاة. إذا رفض السيرفر الاتصال، لا تضيفي المفاتيح. لا تحتاجينها لتشغيل المحفظة.")
         st.write("أضيفي المفتاحين في Secrets بإعدادات الاستضافة، وليس هنا أو في GitHub.")
         try:
             k=st.secrets.get("BINANCE_TESTNET_API_KEY","")
@@ -222,11 +253,11 @@ def main():
             except ApiError as e: st.error(str(e))
     with hist:
         st.subheader("اختبار الاستراتيجيات")
-        hsym=st.selectbox("السوق",SYMBOLS,key="hsym")
-        st.caption("آخر ما يصل إلى 1,000 شمعة Testnet (حوالي 3.5 أيام)، لا تمثل السوق الحقيقي.")
+        hsym=st.selectbox("السوق",PAPER_SYMBOLS,key="hsym")
+        st.caption("آخر ما يصل إلى 719 شمعة مكتملة من Kraken (حوالي 2.5 يوم)، اختبار افتراضي لا يثبت الربحية.")
         if st.button("قارن الاستراتيجيات"):
             try:
-                cs=Testnet().candles(hsym,1000)
+                cs=PublicMarket().candles(hsym,719)
                 ss.hist=(hsym,cs,[(n,backtest(cs,n)) for n in PRESETS])
             except (ApiError,ValueError) as e: st.error(str(e))
         if "hist" in ss:
@@ -236,13 +267,13 @@ def main():
                          "العائد %":round((b.equity()/START-1)*100,2),"أكبر تراجع %":round(b.drawdown*100,2),
                          "الصفقات المغلقة":sum(x[1]=="بيع" for x in b.logs)} for n,b in results],hide_index=True)
     with tab:
-        sym=st.selectbox("العملة",SYMBOLS,disabled=ss.bot is not None)
+        sym=st.selectbox("العملة",PAPER_SYMBOLS,disabled=ss.bot is not None)
         preset=st.selectbox("المخاطرة",list(PRESETS),index=1,disabled=ss.bot is not None)
-        st.caption("شموع 5 دقائق، رسوم افتراضية 0.1% لكل اتجاه، انزلاق 0.05%، 3.75 ر.س لكل USDT للعرض فقط.")
+        st.caption("شموع 5 دقائق، رسوم افتراضية 0.1% لكل اتجاه، انزلاق 0.05%، 3.75 ر.س لكل دولار للعرض فقط. مصدر البيانات Kraken.")
         c1,c2=st.columns(2)
         if c1.button("▶ تشغيل",disabled=ss.running or ss.bot is not None,use_container_width=True):
             try:
-                cs=Testnet().candles(sym,60)
+                cs=PublicMarket().candles(sym,60)
                 ss.bot=Bot(*PRESETS[preset])
                 ss.bot.last=cs[-1].ts
                 ss.bot.price=cs[-1].close
@@ -258,7 +289,7 @@ def main():
             b=ss.bot
             if ss.running and b:
                 try:
-                    cs=Testnet().candles(sym,60)
+                    cs=PublicMarket().candles(sym,60)
                     fresh=[c for c in cs if c.ts>b.last]
                     if len(fresh)>1: raise ValueError("انقطع التحديث؛ تم إيقاف التداول بدل تخمين تنفيذ صفقات فائتة.")
                     if fresh:
@@ -277,7 +308,7 @@ def main():
                 st.caption("صفقة افتراضية مفتوحة" if b.qty else "لا توجد صفقة مفتوحة")
                 if b.locked: st.warning("معلق بسبب حد الخسارة اليومي المستهدف")
                 st.line_chart([v for _,v in b.curve],x_label="الشموع",y_label="ريال افتراضي")
-                st.dataframe([{"العملية":side,"سعر USDT":p,"النتيجة (ر.س)":round(pl,3) if side=="بيع" else None,"السبب":r} for _,side,p,pl,r in reversed(b.logs[-30:])],hide_index=True)
+                st.dataframe([{"العملية":side,"سعر USD":p,"النتيجة (ر.س)":round(pl,3) if side=="بيع" else None,"السبب":r} for _,side,p,pl,r in reversed(b.logs[-30:])],hide_index=True)
                 st.download_button("حفظ سجل CSV",export_logs(b),"hassala-trades.csv","text/csv")
         panel()
         if ss.bot is not None and not ss.running and st.button("بدء تجربة جديدة (مسح الجلسة)"):
